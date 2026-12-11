@@ -1,3 +1,81 @@
 let civicMap, civicLayer, heatLayer;
-async function loadCivicMap(){const p=new URLSearchParams();['category','priority','status','days'].forEach(k=>{const v=document.getElementById(`filter-${k}`)?.value;if(v)p.set(k,v)});if(document.getElementById('filter-days')?.value==='custom'){const a=document.getElementById('filter-start')?.value,b=document.getElementById('filter-end')?.value;if(a)p.set('start_date',a);if(b)p.set('end_date',b)};const r=await api('/api/map/issues?'+p.toString());if(civicLayer)civicLayer.clearLayers();civicLayer=L.layerGroup().addTo(civicMap);r.data.forEach(x=>L.marker([x.latitude,x.longitude]).addTo(civicLayer).bindPopup(`<b>${esc(x.issue_code)}</b><br>${esc(x.category)}<br>Reports: ${x.report_count}<br>${priorityBadge(x.priority_level)} ${statusBadge(x.status)}<br><a href="/admin/issues/${x.id}">View details</a>`));if(document.getElementById('heat-toggle').checked){const h=await api('/api/map/heatmap?'+p.toString());if(heatLayer)civicMap.removeLayer(heatLayer);heatLayer=L.heatLayer(h.data,{radius:25,blur:18,maxZoom:17}).addTo(civicMap)}else if(heatLayer){civicMap.removeLayer(heatLayer);heatLayer=null}}
-document.addEventListener('DOMContentLoaded',()=>{if(!document.getElementById('civic-map'))return;civicMap=L.map('civic-map').setView([18.5204,73.8567],12);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap contributors'}).addTo(civicMap);['category','priority','status','days','start','end'].forEach(k=>document.getElementById(`filter-${k==='start'?'filter-start':k==='end'?'filter-end':'filter-'+k}`)?.addEventListener('change',loadCivicMap));document.getElementById('filter-days').addEventListener('change',()=>{const custom=document.getElementById('filter-days').value==='custom';document.getElementById('filter-start').classList.toggle('d-none',!custom);document.getElementById('filter-end').classList.toggle('d-none',!custom);loadCivicMap()});document.getElementById('heat-toggle').addEventListener('change',loadCivicMap);loadCivicMap()});
+let civicMapRequest = 0;
+
+function civicMapFilters() {
+  const params = new URLSearchParams();
+  ['category', 'priority', 'status', 'days'].forEach((name) => {
+    const value = document.getElementById(`filter-${name}`)?.value;
+    if (value) params.set(name, value);
+  });
+
+  if (document.getElementById('filter-days')?.value === 'custom') {
+    const start = document.getElementById('filter-start')?.value;
+    const end = document.getElementById('filter-end')?.value;
+    if (start) params.set('start_date', start);
+    if (end) params.set('end_date', end);
+  }
+
+  return params.toString();
+}
+
+function updateCustomDateFilters() {
+  const custom = document.getElementById('filter-days')?.value === 'custom';
+  document.getElementById('filter-start')?.classList.toggle('d-none', !custom);
+  document.getElementById('filter-end')?.classList.toggle('d-none', !custom);
+}
+
+async function loadCivicMap() {
+  const requestId = ++civicMapRequest;
+  const query = civicMapFilters();
+  const heatToggle = document.getElementById('heat-toggle');
+
+  try {
+    const response = await api(`/api/map/issues?${query}`);
+    if (requestId !== civicMapRequest) return;
+
+    if (!civicLayer) civicLayer = L.layerGroup().addTo(civicMap);
+    civicLayer.clearLayers();
+    response.data.forEach((issue) => {
+      L.marker([issue.latitude, issue.longitude])
+        .addTo(civicLayer)
+        .bindPopup(`<b>${esc(issue.issue_code)}</b><br>${esc(issue.category)}<br>Reports: ${issue.report_count}<br>${priorityBadge(issue.priority_level)} ${statusBadge(issue.status)}<br><a href="/admin/issues/${issue.id}">View details</a>`);
+    });
+
+    if (heatToggle?.checked) {
+      if (typeof L.heatLayer !== 'function') {
+        throw new Error('The heatmap plugin did not load. Refresh the page and try again.');
+      }
+      const heatResponse = await api(`/api/map/heatmap?${query}`);
+      if (requestId !== civicMapRequest || !heatToggle.checked) return;
+      if (heatLayer) civicMap.removeLayer(heatLayer);
+      heatLayer = L.heatLayer(heatResponse.data, { radius: 25, blur: 18, maxZoom: 17 }).addTo(civicMap);
+    } else if (heatLayer) {
+      civicMap.removeLayer(heatLayer);
+      heatLayer = null;
+    }
+  } catch (error) {
+    if (requestId !== civicMapRequest) return;
+    if (heatToggle?.checked && typeof L.heatLayer !== 'function') heatToggle.checked = false;
+    showAlert(error.message || 'Could not load civic map data.', 'danger');
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (!document.getElementById('civic-map')) return;
+
+  civicMap = L.map('civic-map').setView([18.5204, 73.8567], 12);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '© OpenStreetMap contributors',
+  }).addTo(civicMap);
+
+  ['category', 'priority', 'status', 'start', 'end'].forEach((name) => {
+    document.getElementById(`filter-${name}`)?.addEventListener('change', loadCivicMap);
+  });
+  document.getElementById('filter-days')?.addEventListener('change', () => {
+    updateCustomDateFilters();
+    loadCivicMap();
+  });
+  document.getElementById('heat-toggle')?.addEventListener('change', loadCivicMap);
+  updateCustomDateFilters();
+  loadCivicMap();
+});

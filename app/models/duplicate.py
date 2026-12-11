@@ -4,6 +4,13 @@ from app import db
 
 class DuplicateCandidate(db.Model):
     __tablename__ = "duplicate_candidates"
+    __table_args__ = (
+        db.UniqueConstraint(
+            "new_report_id",
+            "existing_report_id",
+            name="uq_duplicate_candidate_report_pair",
+        ),
+    )
     id = db.Column(db.Integer, primary_key=True)
     new_report_id = db.Column(db.Integer, db.ForeignKey("reports.id", ondelete="CASCADE"), nullable=False, index=True)
     existing_report_id = db.Column(db.Integer, db.ForeignKey("reports.id", ondelete="CASCADE"), nullable=False, index=True)

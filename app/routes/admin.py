@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from flask import Blueprint, request
+from flask import Blueprint, current_app, request
 from sqlalchemy import or_, func
 from app import db
 from app.models.user import User
@@ -11,6 +11,7 @@ from app.models.duplicate import DuplicateCandidate
 from app.models.audit import IssueStatusHistory, IssueAssignment, SystemSetting
 from app.services.clustering_service import cluster_all_reports, _new_issue_from_report
 from app.services.priority_service import recalculate_issue_priority, refresh_issue_priorities
+from app.services.duplicate_service import analyze_duplicates
 from app.utils.api import success, error
 from app.utils.security import require_role, require_csrf, current_user_id
 from app.routes.issues import serialize_issue
@@ -23,6 +24,23 @@ VALID_STATUSES = {"REPORTED", "UNDER_REVIEW", "VERIFIED", "ASSIGNED", "IN_PROGRE
 
 def report_image_url(report):
     return f"/uploads/{stored_image_filename(report.image_path)}"
+
+
+def same_active_assignment(assignment, issue_id, person, department):
+    """Return whether an open assignment already matches this request."""
+    if assignment.completed_at is not None or assignment.issue_id != issue_id:
+        return False
+    return (
+        assignment.assigned_to.strip().casefold() == person.strip().casefold()
+        and assignment.department.strip().casefold() == department.strip().casefold()
+    )
+
+
+def find_active_assignment(assignments, issue_id, person, department):
+    return next(
+        (row for row in assignments if same_active_assignment(row, issue_id, person, department)),
+        None,
+    )
 
 
 def audit_status(issue, new_status, remarks=None):
@@ -130,6 +148,32 @@ def duplicates():
     ], "Duplicate candidates retrieved.", page=page, limit=limit, total=p.total, pages=p.pages)
 
 
+@admin_bp.post("/duplicates/recheck")
+@require_role("ADMIN")
+def recheck_duplicates():
+    require_csrf()
+    checked = 0
+    found = 0
+    errors = 0
+    # Fetch bounded batches so commits do not invalidate a streaming database cursor.
+    last_id = 0
+    while True:
+        batch = Report.query.filter(Report.id > last_id).order_by(Report.id.asc()).limit(100).all()
+        if not batch:
+            break
+        for report in batch:
+            try:
+                found += len(analyze_duplicates(report, commit=False))
+            except Exception as exc:
+                db.session.rollback()
+                errors += 1
+                current_app.logger.warning("Duplicate recheck failed for report %s: %s", report.id, exc)
+            checked += 1
+        last_id = batch[-1].id
+        db.session.commit()
+    return success({"reports_checked": checked, "candidates_created": found, "errors": errors}, "Duplicate recheck completed.")
+
+
 @admin_bp.post("/duplicates/<int:candidate_id>/confirm")
 @require_role("ADMIN")
 def confirm_duplicate(candidate_id):
@@ -222,12 +266,21 @@ def set_status(issue_id):
 @require_role("ADMIN")
 def assign_issue(issue_id):
     require_csrf()
-    issue = Issue.query.get_or_404(issue_id)
+    # Serialize simultaneous submissions for one issue so double-clicks and
+    # retried requests cannot create duplicate active assignment rows.
+    issue = Issue.query.with_for_update().get_or_404(issue_id)
     data = request.get_json(silent=True) or {}
     person = (data.get("assigned_to") or "").strip()
     department = (data.get("department") or "").strip()
     if not person or not department:
         return error("Assigned person and department are required.")
+
+    active_assignments = IssueAssignment.query.filter_by(issue_id=issue.id).filter(
+        IssueAssignment.completed_at.is_(None)
+    ).all()
+    if find_active_assignment(active_assignments, issue.id, person, department):
+        return success(serialize_issue(issue), "This issue is already assigned to that person and department.")
+
     db.session.add(IssueAssignment(issue_id=issue.id, assigned_to=person, department=department, remarks=data.get("remarks")))
     audit_status(issue, "ASSIGNED", "Issue assigned to responsible department/person.")
     db.session.commit()
